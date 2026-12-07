@@ -1,0 +1,25 @@
+configuration:
+  name:
+    name: Home name
+    description: Used in notification titles, e.g. "Kvadrat UPS".
+  notifications:
+    name: Notifications
+    description: Send mains lost/restored, startup and low-battery notifications.
+  notify_action:
+    name: Notify action
+    description: The Home Assistant action used for notifications.
+  safe_shutdown:
+    name: Shut down on empty battery
+    description: >-
+      When a cell stays below 3.15 V on battery for 60 s, stop Home Assistant,
+      arm the UPS to power the Pi back on when charging resumes, and shut down.
+      Turn off only for testing.
+  oled:
+    name: Pioneer600 OLED
+    description: Show the status screen if a Pioneer600 is detected.
+  oled_interfaces:
+    name: Network interfaces on the screen
+    description: Shown in this order; if several are connected the screen alternates.
+  poll_interval:
+    name: Poll interval (seconds)
+    description: How often the UPS is read and the screen refreshed.

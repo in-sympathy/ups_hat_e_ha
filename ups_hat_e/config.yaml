@@ -1,0 +1,38 @@
+name: UPS HAT (E) + Pioneer600
+version: "1.0.0"
+slug: ups_hat_e
+description: >-
+  Waveshare UPS HAT (E) monitor - battery and mains sensors, notifications,
+  clean shutdown on empty battery - plus the Pioneer600 OLED status screen.
+url: https://github.com/in-sympathy/ups_hat_e_ha
+arch:
+  - aarch64
+startup: services
+boot: auto
+host_network: true
+homeassistant_api: true
+hassio_api: true
+hassio_role: manager
+gpio: true
+devices:
+  - /dev/i2c-1
+  - /dev/spidev0.0
+options:
+  name: Kvadrat
+  notifications: true
+  notify_action: notify.notify
+  safe_shutdown: true
+  oled: true
+  oled_interfaces:
+    - end0
+    - wlan0
+  poll_interval: 2
+schema:
+  name: str
+  notifications: bool
+  notify_action: match(^[a-z0-9_]+\.[a-z0-9_]+$)
+  safe_shutdown: bool
+  oled: bool
+  oled_interfaces:
+    - str
+  poll_interval: int(1,60)
