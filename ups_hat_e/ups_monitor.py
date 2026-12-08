@@ -8,8 +8,9 @@ low-voltage rule and the same OLED status screen - with three HA OS changes:
 
   * Notifications go through a Home Assistant notify action (notify.notify by
     default, so every device with the HA app gets them) instead of Alertzy.
-  * UPS readings are published to Home Assistant as entities
-    (sensor.ups_battery, binary_sensor.ups_mains_power, ...).
+  * UPS readings become Home Assistant entities through MQTT discovery
+    (sensor.ups_battery, binary_sensor.ups_mains_power, ...), grouped under a
+    "UPS HAT (E)" device.
   * The low-battery shutdown goes through the Supervisor: stop Home Assistant
     Core cleanly (closes the database), arm the UPS's "power back on when
     charging" trigger, then shut the host down.
@@ -32,6 +33,7 @@ import time
 import urllib.error
 import urllib.request
 
+import paho.mqtt.client as mqtt
 import psutil
 from PIL import Image, ImageDraw, ImageFont
 from smbus2 import SMBus
@@ -78,9 +80,10 @@ def log(msg):
 SUPERVISOR_URL = "http://supervisor"
 
 
-def supervisor_call(method, path, payload=None, timeout=10):
+def supervisor_request(method, path, payload=None, timeout=10):
     """Call the Supervisor API (or HA Core through its /core/api proxy).
-    Returns the HTTP status; raises on network errors and non-2xx codes."""
+    Returns (status, parsed JSON or None); raises on network errors and
+    non-2xx codes."""
     token = os.environ.get("SUPERVISOR_TOKEN", "")
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
@@ -93,97 +96,274 @@ def supervisor_call(method, path, payload=None, timeout=10):
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status
+        body = resp.read()
+        try:
+            return resp.status, json.loads(body) if body else None
+        except ValueError:
+            return resp.status, None
 
 
-class HomeAssistantLink:
-    """Everything that talks to Home Assistant runs on one background thread,
-    so a slow or restarting Core can never stall the main loop - including
-    the low-voltage safety check."""
+def supervisor_call(method, path, payload=None, timeout=10):
+    return supervisor_request(method, path, payload, timeout)[0]
 
-    REPOST_ALL_SECONDS = 60  # re-send everything now and then: posted states
-                             # vanish when Core restarts
-    NOTIFY_RETRIES = 60      # x 5 s
+
+class Notifier:
+    """Notifications run on their own thread, so a slow or restarting Core
+    can never stall the main loop - including the low-voltage check."""
+
+    NOTIFY_RETRIES = 60  # x 5 s: covers Core still starting after a boot
 
     def __init__(self, options):
         self._options = options
         self._jobs = queue.Queue()
-        self._lock = threading.Lock()
-        self._pending_states = {}
-        self._last_posted = {}
-        self._last_full_post = 0.0
+        self._failing = False
         threading.Thread(target=self._worker, daemon=True).start()
-
-    # -- called from the main loop -----------------------------------------
-    def set_states(self, states):
-        """states: {entity_id: (state, attributes)} - posted if changed."""
-        with self._lock:
-            self._pending_states.update(states)
 
     def notify(self, message, title=None):
         if not self._options["notifications"]:
             log(f"[notification off] {message}")
             return
-        self._jobs.put(("notify", title or f"{self._options['name']} UPS", message, 0))
+        self._jobs.put((title or f"{self._options['name']} UPS", message, 0))
 
-    # -- worker thread -------------------------------------------------------
     def _worker(self):
         while True:
-            try:
-                job = self._jobs.get(timeout=1)
-            except queue.Empty:
-                job = None
-            if job and job[0] == "notify":
-                _, title, message, attempts = job
-                if not self._send_notification(title, message):
-                    # Core may still be starting (right after boot) or
-                    # restarting - keep trying for about 5 minutes.
-                    if attempts < self.NOTIFY_RETRIES:
-                        time.sleep(5)
-                        self._jobs.put(("notify", title, message, attempts + 1))
-                    else:
-                        log(f"Giving up on notification: {message}")
-            self._flush_states()
+            title, message, attempts = self._jobs.get()
+            if self._send(title, message):
+                continue
+            if attempts < self.NOTIFY_RETRIES:
+                time.sleep(5)
+                self._jobs.put((title, message, attempts + 1))
+            else:
+                log(f"Giving up on notification: {message}")
 
-    def _send_notification(self, title, message):
+    def _send(self, title, message):
         domain, _, service = self._options["notify_action"].partition(".")
         try:
-            supervisor_call(
-                "POST",
-                f"/core/api/services/{domain}/{service}",
-                {"title": title, "message": message},
-            )
+            supervisor_call("POST", f"/core/api/services/{domain}/{service}",
+                            {"title": title, "message": message})
             log(f"Notified: {message}")
-            self._notify_failing = False
+            self._failing = False
             return True
         except (urllib.error.URLError, OSError) as e:
-            if not getattr(self, "_notify_failing", False):
+            if not self._failing:
                 log(f"Notification not sent yet ({e}), will retry: {message}")
-            self._notify_failing = True
+            self._failing = True
             return False
 
-    def _flush_states(self):
-        now = time.monotonic()
-        full = now - self._last_full_post >= self.REPOST_ALL_SECONDS
-        with self._lock:
-            pending = dict(self._pending_states)
-        ok = True
-        for entity_id, value in pending.items():
-            if not full and self._last_posted.get(entity_id) == value:
-                continue
-            state, attributes = value
+
+# Version 1.0.0 created these with Home Assistant's state API (no unique ID).
+# If they're still in the state machine when the MQTT entities appear, the new
+# entities would get "_2" IDs - so they're removed first. Matched by their
+# 1.0.0 friendly names, so the new MQTT entities are never touched.
+LEGACY_STATES = {
+    "sensor.ups_battery": "UPS battery",
+    "binary_sensor.ups_mains_power": "UPS mains power",
+    "sensor.ups_status": "UPS status",
+    "sensor.ups_battery_voltage": "UPS battery voltage",
+    "sensor.ups_lowest_cell_voltage": "UPS lowest cell voltage",
+    "sensor.ups_battery_current": "UPS battery current",
+    "sensor.ups_input_power": "UPS input power",
+    "sensor.ups_remaining_capacity": "UPS remaining capacity",
+    "sensor.ups_time_to_empty": "UPS time to empty",
+    "sensor.ups_time_to_full": "UPS time to full",
+}
+
+
+def remove_legacy_states():
+    removed = 0
+    for entity_id, legacy_name in LEGACY_STATES.items():
+        try:
+            _, state = supervisor_request("GET", f"/core/api/states/{entity_id}")
+        except urllib.error.HTTPError:
+            continue  # 404: not there
+        except (urllib.error.URLError, OSError):
+            return  # Core not up (e.g. right after boot): nothing left over
+        if (state or {}).get("attributes", {}).get("friendly_name") == legacy_name:
             try:
-                supervisor_call(
-                    "POST",
-                    f"/core/api/states/{entity_id}",
-                    {"state": state, "attributes": attributes},
-                )
-                self._last_posted[entity_id] = value
-            except (urllib.error.URLError, OSError):
-                ok = False  # Core restarting - try again next round
-                break
-        if full and ok:
-            self._last_full_post = now
+                supervisor_call("DELETE", f"/core/api/states/{entity_id}")
+                removed += 1
+            except (urllib.error.URLError, OSError) as e:
+                log(f"Could not remove old state {entity_id}: {e}")
+    if removed:
+        log(f"Removed {removed} entities left over from version 1.0.0")
+
+
+APP_VERSION = "1.1.0"
+MQTT_BASE = "ups_hat_e"
+MQTT_STATE = f"{MQTT_BASE}/state"
+MQTT_AVAILABILITY = f"{MQTT_BASE}/availability"
+HA_STATUS = "homeassistant/status"
+DISCOVERY_PREFIX = "homeassistant"
+STATE_REPUBLISH_SECONDS = 30
+STATUS_OPTIONS = ["Fast charging", "Charging", "On mains", "On battery"]
+
+# (component, key, name, extra config). Entity IDs stay those of 1.0.0:
+# <component>.ups_<key>.
+ENTITIES = [
+    ("sensor", "battery", "Battery", {
+        "device_class": "battery", "unit_of_measurement": "%",
+        "state_class": "measurement", "value_template": "{{ value_json.battery }}"}),
+    ("binary_sensor", "mains_power", "Mains power", {
+        "device_class": "power", "payload_on": "on", "payload_off": "off",
+        "value_template": "{{ value_json.mains }}"}),
+    ("sensor", "status", "Status", {
+        "device_class": "enum", "options": STATUS_OPTIONS,
+        "icon": "mdi:power-plug-battery", "value_template": "{{ value_json.status }}"}),
+    ("sensor", "battery_voltage", "Battery voltage", {
+        "device_class": "voltage", "unit_of_measurement": "V",
+        "state_class": "measurement", "suggested_display_precision": 2,
+        "value_template": "{{ value_json.battery_v }}"}),
+    ("sensor", "lowest_cell_voltage", "Lowest cell voltage", {
+        "device_class": "voltage", "unit_of_measurement": "V",
+        "state_class": "measurement", "suggested_display_precision": 3,
+        "value_template": "{{ value_json.lowest_cell_v }}",
+        "json_attributes_topic": MQTT_STATE,
+        "json_attributes_template": "{{ {'cells_v': value_json.cells_v} | tojson }}"}),
+    ("sensor", "battery_current", "Battery current", {
+        "device_class": "current", "unit_of_measurement": "mA",
+        "state_class": "measurement", "value_template": "{{ value_json.battery_ma }}"}),
+    ("sensor", "input_power", "Input power", {
+        "device_class": "power", "unit_of_measurement": "W",
+        "state_class": "measurement", "suggested_display_precision": 2,
+        "value_template": "{{ value_json.input_w }}"}),
+    ("sensor", "remaining_capacity", "Remaining capacity", {
+        "unit_of_measurement": "mAh", "state_class": "measurement",
+        "icon": "mdi:battery-heart-variant",
+        "value_template": "{{ value_json.remaining_mah }}"}),
+    ("sensor", "time_to_empty", "Time to empty", {
+        "device_class": "duration", "unit_of_measurement": "min",
+        "value_template": "{{ value_json.time_to_empty }}"}),
+    ("sensor", "time_to_full", "Time to full", {
+        "device_class": "duration", "unit_of_measurement": "min",
+        "value_template": "{{ value_json.time_to_full }}"}),
+]
+
+
+def discovery_messages():
+    """(topic, payload) for every entity's retained discovery config."""
+    device = {
+        "identifiers": [MQTT_BASE],
+        "name": "UPS HAT (E)",
+        "manufacturer": "Waveshare",
+        "model": "UPS HAT (E)",
+        "sw_version": APP_VERSION,
+    }
+    for component, key, name, extra in ENTITIES:
+        config = {
+            "name": name,
+            "unique_id": f"{MQTT_BASE}_{key}",
+            "default_entity_id": f"{component}.ups_{key}",
+            "state_topic": MQTT_STATE,
+            "availability_topic": MQTT_AVAILABILITY,
+            "device": device,
+            **extra,
+        }
+        yield f"{DISCOVERY_PREFIX}/{component}/{MQTT_BASE}/{key}/config", json.dumps(config)
+
+
+def mqtt_settings():
+    """Broker address and credentials from the Supervisor (Mosquitto app)."""
+    _, body = supervisor_request("GET", "/services/mqtt")
+    return (body or {}).get("data") or {}
+
+
+class MqttLink:
+    """Publishes the UPS as an MQTT-discovered device. Reconnects by itself;
+    if no broker is installed it keeps checking every minute."""
+
+    RETRY_SECONDS = 60
+
+    def __init__(self):
+        self.client = None
+        self.connected = False
+        self._next_try = 0.0
+        self._last_payload = None
+        self._last_publish = 0.0
+        self._available = None
+        self._warned = False
+        self._stopping = False
+
+    # -- connection ------------------------------------------------------
+    def ensure_started(self):
+        if self.client is not None or time.monotonic() < self._next_try:
+            return
+        self._next_try = time.monotonic() + self.RETRY_SECONDS
+        try:
+            cfg = mqtt_settings()
+        except (urllib.error.URLError, OSError) as e:
+            cfg = {}
+            if not self._warned:
+                log(f"No MQTT broker available ({e}) - install the Mosquitto broker "
+                    "app; checking again every minute")
+                self._warned = True
+        if not cfg.get("host"):
+            return
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                             client_id=f"{MQTT_BASE}-{socket.gethostname()}")
+        if cfg.get("username"):
+            client.username_pw_set(cfg["username"], cfg.get("password"))
+        if cfg.get("ssl"):
+            client.tls_set()
+        client.will_set(MQTT_AVAILABILITY, "offline", retain=True)
+        client.on_connect = self._on_connect
+        client.on_disconnect = self._on_disconnect
+        client.on_message = self._on_message
+        client.reconnect_delay_set(1, 30)
+        client.connect_async(cfg["host"], int(cfg.get("port", 1883)), keepalive=60)
+        client.loop_start()
+        self.client = client
+        log(f"MQTT: connecting to {cfg['host']}:{cfg.get('port', 1883)}")
+
+    def _on_connect(self, client, _userdata, _flags, reason_code, _properties):
+        if reason_code.is_failure:
+            log(f"MQTT: connection refused ({reason_code})")
+            return
+        self.connected = True
+        log("MQTT: connected - publishing the UPS HAT (E) device")
+        client.subscribe(HA_STATUS)
+        self._publish_discovery()
+
+    def _on_disconnect(self, _client, _userdata, _flags, reason_code, _properties):
+        if self.connected and not self._stopping:
+            log(f"MQTT: disconnected ({reason_code}) - reconnecting")
+        self.connected = False
+
+    def _on_message(self, _client, _userdata, msg):
+        # Home Assistant restarted: send everything again so it's back at once
+        if msg.topic == HA_STATUS and msg.payload == b"online":
+            self._publish_discovery()
+
+    def _publish_discovery(self):
+        for topic, payload in discovery_messages():
+            self.client.publish(topic, payload, retain=True)
+        self._available = None  # re-send availability and state
+        self._last_payload = None
+
+    # -- called from the main loop ------------------------------------------
+    def publish(self, reading):
+        """reading: the latest UPS read, or None if the UPS isn't readable."""
+        if not self.connected:
+            return
+        available = "online" if reading is not None else "offline"
+        if available != self._available:
+            self.client.publish(MQTT_AVAILABILITY, available, retain=True)
+            self._available = available
+        if reading is None:
+            return
+        payload = json.dumps(ups_payload(reading))
+        now = time.monotonic()
+        if payload != self._last_payload or now - self._last_publish >= STATE_REPUBLISH_SECONDS:
+            self.client.publish(MQTT_STATE, payload)
+            self._last_payload, self._last_publish = payload, now
+
+    def stop(self):
+        self._stopping = True
+        if self.client is not None:
+            if self.connected:
+                self.client.publish(MQTT_AVAILABILITY, "offline", retain=True).wait_for_publish(2)
+            self.client.disconnect()
+            self.client.loop_stop()
+            self.client = None
 
 
 # ---------------------------------------------------------------------------
@@ -240,40 +420,22 @@ def ups_status_text(r):
     return "On battery"
 
 
-def ups_entities(r):
-    """Home Assistant entities for one UPS reading."""
+def ups_payload(r):
+    """The JSON state message for one UPS reading (see ENTITIES)."""
     on_battery = r["battery_ma"] < 0
-    cell_min = min(r["cells_mv"])
     return {
-        "sensor.ups_battery": (r["percent"], {
-            "friendly_name": "UPS battery", "unit_of_measurement": "%",
-            "device_class": "battery", "state_class": "measurement"}),
-        "binary_sensor.ups_mains_power": ("on" if r["vbus_powered"] else "off", {
-            "friendly_name": "UPS mains power", "device_class": "power"}),
-        "sensor.ups_status": (ups_status_text(r), {
-            "friendly_name": "UPS status", "icon": "mdi:power-plug-battery"}),
-        "sensor.ups_battery_voltage": (round(r["battery_mv"] / 1000, 2), {
-            "friendly_name": "UPS battery voltage", "unit_of_measurement": "V",
-            "device_class": "voltage", "state_class": "measurement"}),
-        "sensor.ups_lowest_cell_voltage": (round(cell_min / 1000, 3), {
-            "friendly_name": "UPS lowest cell voltage", "unit_of_measurement": "V",
-            "device_class": "voltage", "state_class": "measurement",
-            "cells_v": [round(c / 1000, 3) for c in r["cells_mv"]]}),
-        "sensor.ups_battery_current": (r["battery_ma"], {
-            "friendly_name": "UPS battery current", "unit_of_measurement": "mA",
-            "device_class": "current", "state_class": "measurement"}),
-        "sensor.ups_input_power": (round(r["vbus_mw"] / 1000, 2), {
-            "friendly_name": "UPS input power", "unit_of_measurement": "W",
-            "device_class": "power", "state_class": "measurement"}),
-        "sensor.ups_remaining_capacity": (r["remaining_mah"], {
-            "friendly_name": "UPS remaining capacity", "unit_of_measurement": "mAh",
-            "state_class": "measurement", "icon": "mdi:battery-heart-variant"}),
-        "sensor.ups_time_to_empty": (r["minutes_to_empty"] if on_battery else "unknown", {
-            "friendly_name": "UPS time to empty", "unit_of_measurement": "min",
-            "device_class": "duration"}),
-        "sensor.ups_time_to_full": (r["minutes_to_full"] if not on_battery else "unknown", {
-            "friendly_name": "UPS time to full", "unit_of_measurement": "min",
-            "device_class": "duration"}),
+        "battery": r["percent"],
+        "mains": "on" if r["vbus_powered"] else "off",
+        "status": ups_status_text(r),
+        "battery_v": round(r["battery_mv"] / 1000, 2),
+        "lowest_cell_v": round(min(r["cells_mv"]) / 1000, 3),
+        "cells_v": [round(c / 1000, 3) for c in r["cells_mv"]],
+        "battery_ma": r["battery_ma"],
+        "input_w": round(r["vbus_mw"] / 1000, 2),
+        "remaining_mah": r["remaining_mah"],
+        # null renders as "None", which an MQTT sensor shows as unknown
+        "time_to_empty": r["minutes_to_empty"] if on_battery else None,
+        "time_to_full": None if on_battery else r["minutes_to_full"],
     }
 
 
@@ -602,10 +764,11 @@ class Oled:
 # ---------------------------------------------------------------------------
 def main():
     options = load_options()
-    log(f"Starting - options: {json.dumps(options)}")
-    ha = HomeAssistantLink(options)
+    log(f"Starting {APP_VERSION} - options: {json.dumps(options)}")
+    ha = Notifier(options)
     watch = PowerWatch(ha)
     oled = Oled(options)
+    link = MqttLink()
     stop = threading.Event()
 
     def on_signal(signum, _frame):
@@ -615,10 +778,13 @@ def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
+    remove_legacy_states()
+
     bus = None
     ups_ok = None
     shutdown_logged = False
     while not stop.is_set():
+        link.ensure_started()
         reading = None
         try:
             if bus is None:
@@ -632,10 +798,9 @@ def main():
             if ups_ok is not False:
                 log(f"UPS not readable ({e}) - retrying every poll")
                 ups_ok = False
-            ha.set_states({"sensor.ups_status": ("unavailable", {"friendly_name": "UPS status"})})
+        link.publish(reading)
 
         if reading is not None:
-            ha.set_states(ups_entities(reading))
             due = watch.update(reading, time.monotonic())
             if due and not shutdown_logged:
                 shutdown_logged = True
@@ -651,6 +816,7 @@ def main():
         stop.wait(options["poll_interval"])
 
     oled.off()
+    link.stop()
     log("Stopped")
 
 

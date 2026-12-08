@@ -16,6 +16,7 @@ A Home Assistant OS app (formerly "add-on") for the Waveshare UPS HAT (E), with 
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Entities](#entities)
+- [Upgrading from 1.0.0](#upgrading-from-100)
 - [Notifications](#notifications)
 - [Low-battery shutdown](#low-battery-shutdown)
 - [Pioneer600 OLED](#pioneer600-oled)
@@ -26,7 +27,7 @@ A Home Assistant OS app (formerly "add-on") for the Waveshare UPS HAT (E), with 
 
 ## Features
 
-- **UPS entities in Home Assistant** — battery %, mains present, charging state, battery and lowest-cell voltage, current, input power, remaining capacity, time to empty / full. Usable in dashboards, automations and history.
+- **UPS entities in Home Assistant** — battery %, mains present, charging state, battery and lowest-cell voltage, current, input power, remaining capacity, time to empty / full. Created through MQTT discovery under a **UPS HAT (E)** device, so they're ordinary entities: rename them, put them in an area, use them in dashboards, automations, history and **iPhone widgets**.
 - **Notifications to every device with the Home Assistant app** — startup state, mains lost, mains restored, battery critically low. Sent through `notify.notify` by default (any notify action can be set).
 - **Clean shutdown on an empty battery** — stops Home Assistant Core first (so the database closes cleanly), arms the UPS to power the Pi back on once charging resumes, then shuts the host down. When mains comes back, the Pi boots by itself.
 - **Pioneer600 OLED status screen** — battery, IP address, RAM, CPU load and temperature, free disk. Detected automatically; does nothing on boards without a Pioneer600.
@@ -41,6 +42,7 @@ A Home Assistant OS app (formerly "add-on") for the Waveshare UPS HAT (E), with 
 | Waveshare UPS HAT (E) | Yes | I2C address `0x2D` on bus 1. |
 | Waveshare Pioneer600 | Optional | Only for the OLED screen (SSD1306 128×64 over SPI0 CE0, DC = GPIO16, RST = GPIO19). |
 | Home Assistant OS | Yes | Needs the Supervisor (apps, host shutdown). Built for HA OS 18.x. |
+| Mosquitto broker app | For the entities | The official MQTT broker app plus the MQTT integration. Without it the OLED, notifications and safe shutdown still work. |
 
 ## Before you install
 
@@ -82,6 +84,15 @@ ls /dev/i2c-1 /dev/spidev0.0
 
 Both must exist.
 
+### 3. Install the MQTT broker (once)
+
+The UPS entities come in through MQTT. If you don't have it yet:
+
+1. **Settings → Apps → App store → Mosquitto broker** → **Install**, turn on **Start on boot**, **Start**.
+2. **Settings → Devices & services**: **MQTT** shows up under *Discovered* → **Add** → **Submit**.
+
+The app gets the broker's address and credentials from the Supervisor automatically — nothing to configure.
+
 ## Installation
 
 1. Click the **Add repository** button above, or go to **Settings → Apps → App store → ⋮ → Repositories** and add:
@@ -96,6 +107,7 @@ Both must exist.
 
    ```
    UPS HAT (E) found at 0x2d: Charging, 87%
+   MQTT: connected - publishing the UPS HAT (E) device
    Pioneer600 found (DS3231 at 0x68)
    OLED ready (GPIO chip /dev/gpiochip0, /dev/spidev0.0)
    Notified: Started up on mains - battery at 87%.
@@ -117,11 +129,13 @@ Updates show up in **Settings → System → Updates** like any other app.
 
 ## Entities
 
+All of them belong to the **UPS HAT (E)** device (**Settings → Devices & services → MQTT → UPS HAT (E)**). When the UPS can't be read, or the app stops, they show as *unavailable*.
+
 | Entity | Unit | Notes |
 |---|---|---|
 | `sensor.ups_battery` | % | Battery device class. |
 | `binary_sensor.ups_mains_power` | on/off | `on` = mains (VBUS) present. |
-| `sensor.ups_status` | text | `Fast charging`, `Charging`, `On mains`, `On battery`; `unavailable` if the UPS can't be read. |
+| `sensor.ups_status` | text | `Fast charging`, `Charging`, `On mains`, `On battery` (an enum sensor, so automations can pick the value from a list). |
 | `sensor.ups_battery_voltage` | V | Pack voltage. |
 | `sensor.ups_lowest_cell_voltage` | V | The lowest of the 4 cells; attribute `cells_v` has all four. |
 | `sensor.ups_battery_current` | mA | Positive charging, negative discharging. |
@@ -129,6 +143,19 @@ Updates show up in **Settings → System → Updates** like any other app.
 | `sensor.ups_remaining_capacity` | mAh | |
 | `sensor.ups_time_to_empty` | min | Only while discharging, otherwise `unknown`. |
 | `sensor.ups_time_to_full` | min | Only while not discharging, otherwise `unknown`. |
+
+### iPhone widgets
+
+Because they're registered entities, they appear in the Home Assistant app's widget editor: **Settings → Companion app → Widgets** → create a **Custom widget** and pick e.g. `sensor.ups_battery` and `sensor.ups_status`. The **Gauge** lock-screen widget suits the battery %. If they don't show up right after installing, **Reload all widgets** on the same page.
+
+## Upgrading from 1.0.0
+
+Version 1.0.0 created the entities through Home Assistant's state API, without unique IDs. 1.1.0 switches to MQTT discovery and **keeps the same entity IDs**, so dashboards, automations and template helpers that use `sensor.ups_battery` etc. keep working.
+
+1. Install the Mosquitto broker and the MQTT integration ([step 3](#3-install-the-mqtt-broker-once)).
+2. Update the app.
+
+On start, 1.1.0 removes the old 1.0.0 states (recognised by their old names) before announcing the MQTT entities, so the new ones don't end up as `sensor.ups_battery_2`. Template helpers you made only to get the UPS values into iPhone widgets can be deleted — use the UPS entities directly.
 
 ## Notifications
 
@@ -171,7 +198,7 @@ The screen is SPI and can't be probed directly, so the app checks for two other 
 |---|---|---|
 | Runs as | systemd service | Home Assistant app (container) |
 | Notifications | Alertzy + desktop popups | Home Assistant notify action |
-| UPS data | console log, tray icon | Home Assistant entities |
+| UPS data | console log, tray icon | Home Assistant entities (MQTT discovery) |
 | Low-battery shutdown | `sudo poweroff` after arming the UPS | Stop Core → arm UPS → host shutdown via Supervisor |
 | Hardware libraries | `smbus`, `spidev`, `RPi.GPIO`/`rpi-lgpio` | `smbus2`, `python-periphery` (pure Python) |
 | Network on screen | `wlan0` / `eth0` | configurable, default `end0` / `wlan0` |
@@ -186,18 +213,21 @@ The screen is SPI and can't be probed directly, so the app checks for two other 
 
 **`OLED init failed: ...`** Usually `/dev/spidev0.0` is missing (SPI not enabled) or the GPIO chip couldn't be opened; the message says which.
 
-**Entities disappear after restarting Home Assistant.** Expected for up to a minute — see the first technical note.
+**Log says `No MQTT broker available`.** The Mosquitto broker app isn't installed or running — see [step 3](#3-install-the-mqtt-broker-once). The app checks again every minute; everything except the entities keeps working meanwhile.
+
+**Entities are called `sensor.ups_battery_2` etc.** Something else held the old IDs when the device was first announced. Delete the `_2` entities' device (**MQTT → UPS HAT (E) → Delete**), remove whatever holds the plain IDs, and restart the app.
 
 **Testing the shutdown without shutting down.** Set `safe_shutdown: false`: the log then shows `Low-voltage shutdown due, but safe_shutdown is off` instead.
 
 ## Technical notes
 
-- **Entities are created through Home Assistant's state API**, so they have no unique ID: they work in dashboards, automations and history, but can't be renamed or given an area in the UI. After a Core restart they're back within a minute (everything is re-sent every 60 s). An MQTT-discovery version would make them full entities; not needed for now.
-- **All Home Assistant calls run on a background thread**, so a slow or restarting Core can never delay the low-voltage check.
+- **MQTT layout:** retained discovery configs under `homeassistant/<component>/ups_hat_e/<key>/config`, one JSON state message on `ups_hat_e/state` (sent on change and at least every 30 s), and `ups_hat_e/availability` (`online`/`offline`, with an `offline` last-will). When Home Assistant restarts it announces `online` on `homeassistant/status` and the app re-sends everything at once. Entity IDs are fixed with `default_entity_id`.
+- **The broker's address and credentials come from the Supervisor** (`services: mqtt:want`), so nothing is configured by hand. `want` rather than `need`: the app runs without a broker, just without entities.
+- **Network calls never block the safety check:** notifications run on their own thread and MQTT on paho's network thread, so a slow or restarting Core can't delay the low-voltage rule.
 - **The 40-pin header GPIO chip is found by label** (`pinctrl-rp1` on a Pi 5) through the GPIO character device, because its `/dev/gpiochipN` number changes between kernel versions.
 - **Register `0x02` bit 5 means "VBUS is powered"** per Waveshare's Register Manual; the stock demo's "Discharge state" label for that bit is wrong. Mains detection uses the manual's meaning.
 - **Register `0x01` is a one-time trigger**, not a setting: writing `0x55` cuts power after ~30 s and powers the Pi back on once charging is detected. Waveshare documents a separate auto-start-on-power bit (BIT0 of `0x40`, default on); the app doesn't change it.
-- **Permissions:** the app needs `hassio_role: manager` (to stop Core and shut the host down), `homeassistant_api` (entities and notifications), `gpio`, `/dev/i2c-1`, `/dev/spidev0.0`, and host networking (to see the Pi's interface addresses). That lowers its security rating in the app store; that's expected.
+- **Permissions:** the app needs `hassio_role: manager` (to stop Core and shut the host down), `homeassistant_api` (notifications), the MQTT service, `gpio`, `/dev/i2c-1`, `/dev/spidev0.0`, and host networking (to see the Pi's interface addresses). That lowers its security rating in the app store; that's expected.
 
 ## Credits
 

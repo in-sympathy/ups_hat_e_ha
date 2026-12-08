@@ -4,7 +4,8 @@ Home Assistant OS version of [in-sympathy/ups_hat_e](https://github.com/in-sympa
 
 ## What it does
 
-- Reads the Waveshare UPS HAT (E) over I2C every few seconds and publishes:
+- Reads the Waveshare UPS HAT (E) over I2C every few seconds and publishes,
+  through MQTT discovery as a **UPS HAT (E)** device:
   `sensor.ups_battery`, `binary_sensor.ups_mains_power`, `sensor.ups_status`,
   `sensor.ups_battery_voltage`, `sensor.ups_lowest_cell_voltage`,
   `sensor.ups_battery_current`, `sensor.ups_input_power`,
@@ -20,11 +21,12 @@ Home Assistant OS version of [in-sympathy/ups_hat_e](https://github.com/in-sympa
 
 ## Requirements
 
-`dtparam=i2c_arm=on` and `dtparam=spi=on` in the boot partition's
-`config.txt`, and `i2c-dev` loaded (`/etc/modules-load.d/rpi-i2c.conf`).
+- `dtparam=i2c_arm=on` and `dtparam=spi=on` in the boot partition's
+  `config.txt`, and `i2c-dev` loaded (`/etc/modules-load.d/rpi-i2c.conf`).
+- The **Mosquitto broker** app and the **MQTT** integration, for the entities.
+  Broker credentials are picked up automatically.
 
 ## Notes
 
-The entities are created through Home Assistant's state API, so they have no
-unique ID: they can be used in dashboards and automations but can't be renamed
-or given an area in the UI. They reappear within a minute after a Core restart.
+The entities keep the IDs of version 1.0.0, so existing dashboards and
+automations keep working. Leftover 1.0.0 states are removed on start.
